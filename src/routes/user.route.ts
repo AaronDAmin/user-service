@@ -1,41 +1,24 @@
 import { Router } from 'express';
-import { 
-    loginUser,
-    registerUser,
-    assignRole,
-    blockUser,
-    checkSession,
-    deleteUser,
-    getLoginHistory,
-    getPermissions,
-    getUserProfile,
-    logoutUser,
-    refreshToken,
-    requestPasswordReset,
-    resetPassword,
-    trackLogin,
-    unblockUser,
-    updateUserProfile
-        } from '../controllers/user.controller';
+import * as auth from '../controllers/user.controller';
+import { authenticate } from '../middlewares/user.middleware';
 
+const router = Router();
 
-const userRoutes = Router();
+router.post('/register', auth.registerUser as any);
+router.post('/login', auth.loginUser as any);
+router.post('/logout', auth.logoutUser);
+router.post('/refresh-token', auth.refreshToken as any);
 
-userRoutes.post('/login', loginUser);
-userRoutes.post('/register', registerUser as any);
-userRoutes.post('/assign-role', assignRole);
-userRoutes.post('/block', blockUser);
-userRoutes.post('/unblock', unblockUser);
-userRoutes.post('/delete', deleteUser);
-userRoutes.get('/profile', getUserProfile);
-userRoutes.put('/profile', updateUserProfile);
-userRoutes.get('/permissions', getPermissions);
-userRoutes.get('/login-history', getLoginHistory);
-userRoutes.post('/logout', logoutUser);
-userRoutes.post('/refresh-token', refreshToken);
-userRoutes.post('/request-password-reset', requestPasswordReset);
-userRoutes.post('/reset-password', resetPassword);
-userRoutes.post('/track-login', trackLogin);
-userRoutes.get('/check-session', checkSession);
+router.get('/session', authenticate, auth.getSession);
+router.get('/profile', authenticate, auth.getUserProfile);
+router.put('/profile', authenticate, auth.updateUserProfile);
+router.delete('/me', authenticate, auth.deleteUser);
 
-export default userRoutes;
+router.post('/reset-password', auth.requestPasswordReset as any);
+router.post('/reset-password/confirm', auth.resetPassword as any);
+
+router.post('/block/:id', auth.blockUser);
+router.post('/unblock/:id', auth.unblockUser);
+router.get('/login-history', auth.getLoginHistory);
+router.get('/check-session', auth.checkSession as any);
+export default router;
