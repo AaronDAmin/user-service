@@ -1,137 +1,242 @@
 import { Request, Response } from 'express';
-import { PrismaClient } from '@prisma/client'
+import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcrypt';
+import crypto from 'crypto';
+import {
+  signAccessToken,
+  signRefreshToken,
+  verifyAccessToken,
+  verifyRefreshToken,
+} from '../utils/jwt';
+import { sendResetEmail } from '../utils/email';
 
 const prisma = new PrismaClient();
 
+const COOKIE_OPTIONS = {
+  httpOnly: true,
+  secure: process.env.NODE_ENV === 'production',
+  sameSite: 'strict' as const,
+  path: '/api/auth/refresh-token',
+  maxAge: 7 * 24 * 60 * 60 * 1000,
+};
+
+// ▸ REGISTER
 export const registerUser = async (req: Request, res: Response) => {
-  // Inscription d'un utilisateur :
-  const { email, password, firstName, age, gender } = req.body;
-  // - Valider les données d'entrée
-  if (!email || !password || !firstName || !age || !gender) {
-    return res.status(400).json({ message: 'all inputs are required !' });
+  const { email, password, firstName,lastName, age, gender } = req.body;
+  if (!email || !password || !firstName || !age || !gender || !lastName) {
+    return res.status(400).json({ message: 'All fields are required.' });
   }
-  // - Hasher le mot de passe
-  const hashPassword = await bcrypt.hash(password, 10);
-  // - Enregistrer les données dans la base de données
+
+  const exists = await prisma.user.findUnique({ where: { email } });
+  if (exists) return res.status(409).json({ message: 'Email already exists.' });
+ 
+  const passwordHash = await bcrypt.hash(password, 10);
+
   const newUser = await prisma.user.create({
     data: {
       email,
-      password: hashPassword,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-      Profile: {
-        create: {
-          firstName,
-          age,
-          gender
-        }
-      }
+      passwordHash,
+      profile: { create: { firstName,lastName, age, gender } },
     },
-    include: {
-      Profile: true
-    }
+    include: { profile: true },
   });
-  res.status(200).json({ message: 'registerUser called', newUser });
+
+  res.status(201).json({ user: newUser });
 };
 
+// ▸ LOGIN (set HTTP-only cookie)
 export const loginUser = async (req: Request, res: Response) => {
-  // Connexion d'un utilisateur :
-  // - Vérifier l'existence de l'utilisateur
-  // - Comparer le mot de passe haché
-  // - Générer un token JWT
-  res.status(200).json({ message: 'loginUser called' });
+  const { email, password } = req.body;
+  const ip = req.ip as string, ua = req.get('User-Agent') || '';
+  const user = await prisma.user.findUnique({ where: { email } });
+  let success = false;
+
+  if (user && await bcrypt.compare(password, user.passwordHash)) {
+    if (user.isBlocked) {
+      await prisma.loginHistory.create({ data: { userId: user.id, ip, userAgent: ua, success: false } });
+      return res.status(403).json({ error: 'User is blocked.' });
+    }
+    success = true;
+    const accessToken = signAccessToken(user.id);
+    const refreshToken = signRefreshToken(user.id);
+    await prisma.refreshToken.create({
+      data: {
+        token: refreshToken, userId: user.id,
+        expiresAt: new Date(Date.now()  + COOKIE_OPTIONS.maxAge),
+      },
+    });
+    res.cookie('refreshToken', refreshToken, COOKIE_OPTIONS).json({ accessToken, refreshToken });
+  } else {
+    res.status(401).json({ error: 'Invalid credentials.' });
+  }
+
+  await prisma.loginHistory.create({ data: { userId: user?.id || 0, ip, userAgent: ua, success } });
 };
 
-export const logoutUser = (req: Request, res: Response) => {
-  // Déconnexion de l'utilisateur :
-  // - Supprimer ou invalider le token côté client
-  res.status(200).json({ message: 'logoutUser called' });
-};
-
+// ▸ REFRESH (read token from cookie)
 export const refreshToken = async (req: Request, res: Response) => {
-  // Rafraîchissement du token :
-  // - Vérifier la validité du token de rafraîchissement
-  // - Générer un nouveau token JWT
-  res.status(200).json({ message: 'refreshToken called' });
+  const tokenFromCookie = req.cookies?.refreshToken;
+  if (!tokenFromCookie) return res.status(401).json({ error: 'No token provided' });
+
+  let payload;
+  try {
+    payload = verifyRefreshToken(tokenFromCookie);
+  } catch {
+    return res.status(403).json({ error: 'Invalid refresh token' });
+  }
+
+  const tokenRecord = await prisma.refreshToken.findUnique({
+    where: { token: tokenFromCookie },
+  });
+
+  if (!tokenRecord || tokenRecord.expiresAt < new Date()) {
+    return res.status(403).json({ error: 'Refresh token expired or not found' });
+  }
+
+  // Invalidate old token, issue new one
+  await prisma.refreshToken.delete({ where: { token: tokenFromCookie } });
+
+  const newAccess = signAccessToken(payload.userId);
+  const newRefresh = signRefreshToken(payload.userId);
+
+  await prisma.refreshToken.create({
+    data: {
+      token: newRefresh,
+      userId: payload.userId,
+      expiresAt: new Date(Date.now() + COOKIE_OPTIONS.maxAge),
+    },
+  });
+
+  res
+    .cookie('refreshToken', newRefresh, COOKIE_OPTIONS)
+    .json({ accessToken: newAccess });
 };
 
+// ▸ LOGOUT (clear cookie)
+export const logoutUser = async (req: Request, res: Response) => {
+  const token = req.cookies?.refreshToken;
+  if (token) {
+    await prisma.refreshToken.deleteMany({ where: { token } });
+  }
+
+  res
+    .clearCookie('refreshToken', COOKIE_OPTIONS)
+    .json({ message: 'Logged out successfully' });
+};
+
+// ▸ GET SESSION
+export const getSession = async (req: Request, res: Response) => {
+  const userId = (req as any).userId;
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { id: true, email: true, role: true },
+  });
+  res.json({ user });
+};
+
+// ▸ GET & UPDATE PROFILE
 export const getUserProfile = async (req: Request, res: Response) => {
-  // Récupérer le profil utilisateur :
-  // - Extraire l'utilisateur à partir du token JWT
-  // - Retourner les informations du profil
-  res.status(200).json({ message: 'getUserProfile called' });
+  const userId = (req as any).userId;
+  const profile = await prisma.profile.findUnique({ where: { userId } });
+  res.json({ profile });
 };
 
 export const updateUserProfile = async (req: Request, res: Response) => {
-  // Mettre à jour le profil utilisateur :
-  // - Valider les données mises à jour
-  // - Modifier les informations dans la base de données
-  res.status(200).json({ message: 'updateUserProfile called' });
+  const userId = (req as any).userId;
+  const { firstName, age, gender } = req.body;
+  const updated = await prisma.profile.update({
+    where: { userId },
+    data: { firstName, age, gender },
+  });
+  res.json({ profile: updated });
 };
 
+// ▸ DELETE USER
 export const deleteUser = async (req: Request, res: Response) => {
-  // Supprimer un compte utilisateur :
-  // - Vérifier l'identité de l'utilisateur
-  // - Supprimer le compte dans la base de données
-  res.status(200).json({ message: 'deleteUser called' });
+  const userId = (req as any).userId;
+  await prisma.refreshToken.deleteMany({ where: { userId } });
+  await prisma.profile.delete({ where: { userId } });
+  await prisma.user.delete({ where: { id: userId } });
+  res.json({ message: 'User deleted' });
 };
 
+// ▸ RESET PASSWORD FLOW
 export const requestPasswordReset = async (req: Request, res: Response) => {
-  // Demander une réinitialisation de mot de passe :
-  // - Vérifier l'existence de l'utilisateur
-  // - Générer un token de réinitialisation
-  // - Envoyer un e-mail avec le lien sécurisé
-  res.status(200).json({ message: 'requestPasswordReset called' });
+  const { email } = req.body;
+  const user = await prisma.user.findUnique({ where: { email } });
+  if (!user) return res.json({ message: 'If account exists, email was sent' });
+
+  const token = crypto.randomBytes(32).toString('hex');
+  const expires = new Date(Date.now() + 10 * 60 * 1000);
+
+  await prisma.user.update({
+    where: { email },
+    data: {
+      passwordResetToken: token,
+      passwordResetExpires: expires,
+    },
+  });
+
+  await sendResetEmail(email, token);
+  res.json({ message: 'Reset email sent' });
 };
 
 export const resetPassword = async (req: Request, res: Response) => {
-  // Réinitialiser le mot de passe :
-  // - Valider le token de réinitialisation
-  // - Mettre à jour le mot de passe dans la base de données
-  res.status(200).json({ message: 'resetPassword called' });
-};
+  const { token, newPassword } = req.body;
+  const user = await prisma.user.findFirst({
+    where: {
+      passwordResetToken: token,
+      passwordResetExpires: { gt: new Date() },
+    },
+  });
 
-export const assignRole = async (req: Request, res: Response) => {
-  // Affecter un rôle à un utilisateur :
-  // - Vérifier les permissions de l'utilisateur actuel
-  // - Mettre à jour le rôle dans la base de données
-  res.status(200).json({ message: 'assignRole called' });
-};
+  if (!user) return res.status(400).json({ error: 'Invalid or expired token' });
 
-export const getPermissions = async (req: Request, res: Response) => {
-  // Récupérer les permissions utilisateur :
-  // - Retourner les permissions basées sur le rôle de l'utilisateur
-  res.status(200).json({ message: 'getPermissions called' });
+  const hash = await bcrypt.hash(newPassword, 10);
+  await prisma.user.update({
+    where: { id: user.id },
+    data: {
+      passwordHash: hash,
+      passwordResetToken: null,
+      passwordResetExpires: null,
+    },
+  });
+
+  res.json({ message: 'Password updated' });
 };
 
 export const checkSession = (req: Request, res: Response) => {
-  // Vérifier l'état de session :
-  // - Valider le token JWT
-  // - Retourner un statut de session valide ou invalide
-  res.status(200).json({ message: 'checkSession called' });
+  const token = req.cookies['accessToken'];
+  if (!token) return res.status(200).json({ authenticated: false });
+
+  try {
+    verifyAccessToken(token);
+    res.status(200).json({ authenticated: true });
+  } catch (err) {
+    res.status(200).json({ authenticated: false });
+  }
 };
 
+// ▸ LOGIN HISTORY
+export const getLoginHistory = async (req: Request, res: Response) => {
+  const userId = (req as any).userId;
+  const logs = await prisma.loginHistory.findMany({
+    where: { userId },
+    orderBy: { timestamp: 'desc' },
+    take: 20,
+  });
+  res.json({ history: logs });
+};
+
+// ▸ BLOCK / UNBLOCK USER
 export const blockUser = async (req: Request, res: Response) => {
-  // Bloquer un utilisateur :
-  // - Marquer l'utilisateur comme bloqué dans la base de données
-  res.status(200).json({ message: 'blockUser called' });
+  const { id } = req.params;
+  await prisma.user.update({ where: { id: Number(id) }, data: { isBlocked: true } });
+  res.json({ message: 'User blocked.' });
 };
 
 export const unblockUser = async (req: Request, res: Response) => {
-  // Débloquer un utilisateur :
-  // - Retirer le statut de blocage dans la base de données
-  res.status(200).json({ message: 'unblockUser called' });
-};
-
-export const trackLogin = async (req: Request, res: Response) => {
-  // Suivre les connexions utilisateur :
-  // - Enregistrer les tentatives de connexion réussies ou échouées
-  res.status(200).json({ message: 'trackLogin called' });
-};
-
-export const getLoginHistory = async (req: Request, res: Response) => {
-  // Récupérer l'historique des connexions :
-  // - Rechercher et retourner les tentatives de connexion
-  res.status(200).json({ message: 'getLoginHistory called' });
+  const { id } = req.params;
+  await prisma.user.update({ where: { id: Number(id) }, data: { isBlocked: false } });
+  res.json({ message: 'User unblocked.' });
 };
