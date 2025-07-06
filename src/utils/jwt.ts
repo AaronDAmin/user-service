@@ -1,4 +1,7 @@
 import jwt from 'jsonwebtoken';
+import dotenv from 'dotenv';
+
+dotenv.config();
 
 const ACCESS_TOKEN_SECRET = process.env.ACCESS_TOKEN_SECRET!;
 const REFRESH_TOKEN_SECRET = process.env.REFRESH_TOKEN_SECRET!;
@@ -17,3 +20,4 @@ export const verifyAccessToken = (token: string) =>
 export const verifyRefreshToken = (token: string) =>
   jwt.verify(token, REFRESH_TOKEN_SECRET) as { userId: number };
 
+ 
