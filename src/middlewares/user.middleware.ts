@@ -1,6 +1,8 @@
 // src/middleware/authenticate.ts
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
+import dotenv from 'dotenv';
+dotenv.config();
 
 export const authenticate = (req: Request, res: Response, next: NextFunction):any => {
   const authHeader = req.headers.authorization;
@@ -10,7 +12,7 @@ export const authenticate = (req: Request, res: Response, next: NextFunction):an
   const token = authHeader.split(' ')[1];
 
   try {
-    const payload = jwt.verify(token, process.env.JWT_ACCESS_SECRET!) as { userId: string };
+    const payload = jwt.verify(token, process.env.ACCESS_TOKEN_SECRET!) as { userId: string };
     (req as any).userId = payload.userId;
     next();
   } catch (err) {

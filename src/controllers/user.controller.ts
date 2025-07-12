@@ -10,13 +10,14 @@ import {
 } from '../utils/jwt';
 import { sendResetEmail } from '../utils/email';
 
+
 const prisma = new PrismaClient();
 
 const COOKIE_OPTIONS = {
   httpOnly: true,
   secure: process.env.NODE_ENV === 'production',
   sameSite: 'strict' as const,
-  path: '/api/auth/refresh-token',
+  path: '/api/user',
   maxAge: 7 * 24 * 60 * 60 * 1000,
 };
 
@@ -41,7 +42,15 @@ export const registerUser = async (req: Request, res: Response) => {
     include: { profile: true },
   });
 
-  res.status(201).json({ user: newUser });
+  const accessToken = signAccessToken(newUser.id);
+  const refreshToken = signRefreshToken(newUser.id);
+  await prisma.refreshToken.create({
+    data: {
+      token: refreshToken, userId: newUser.id,
+      expiresAt: new Date(Date.now()  + COOKIE_OPTIONS.maxAge),
+    },
+  });
+  res.cookie('refreshToken', refreshToken, COOKIE_OPTIONS).status(201).json({ user: newUser, accessToken, refreshToken });
 };
 
 // ▸ LOGIN (set HTTP-only cookie)
