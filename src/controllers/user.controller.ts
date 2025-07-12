@@ -24,7 +24,7 @@ const COOKIE_OPTIONS = {
 // ▸ REGISTER
 export const registerUser = async (req: Request, res: Response) => {
   const { email, password, firstName,lastName, age, gender } = req.body;
-  if (!email || !password || !firstName || !age || !gender || !lastName) {
+  if (!email || !password || !firstName || !lastName || !age || !gender ) {
     return res.status(400).json({ message: 'All fields are required.' });
   }
 
@@ -85,8 +85,7 @@ export const loginUser = async (req: Request, res: Response) => {
 // ▸ REFRESH (read token from cookie)
 export const refreshToken = async (req: Request, res: Response) => {
   const tokenFromCookie = req.cookies?.refreshToken;
-  if (!tokenFromCookie) return res.status(401).json({ error: 'No token provided' });
-
+  if (!tokenFromCookie) return res.status(401).json({ error: 'No token provided'});
   let payload;
   try {
     payload = verifyRefreshToken(tokenFromCookie);
@@ -127,7 +126,10 @@ export const logoutUser = async (req: Request, res: Response) => {
   if (token) {
     await prisma.refreshToken.deleteMany({ where: { token } });
   }
-
+    if (!token) {
+    return res.status(400).json({ error: 'No token provided' });
+  }
+  // Clear cookie
   res
     .clearCookie('refreshToken', COOKIE_OPTIONS)
     .json({ message: 'Logged out successfully' });

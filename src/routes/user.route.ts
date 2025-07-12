@@ -6,7 +6,7 @@ const router = Router();
 
 router.post('/register', auth.registerUser as any);
 router.post('/login', auth.loginUser as any);
-router.post('/logout', auth.logoutUser);
+router.post('/logout', auth.logoutUser as any);
 router.post('/refresh-token', auth.refreshToken as any);
 
 router.get('/session', authenticate, auth.getSession);
