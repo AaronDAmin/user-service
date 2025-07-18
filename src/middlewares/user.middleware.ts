@@ -13,7 +13,7 @@ export const authenticate = (req: Request, res: Response, next: NextFunction):an
 
   try {
     const payload = jwt.verify(token, process.env.ACCESS_TOKEN_SECRET!) as { userId: string };
-    (req as any).userId = payload.userId;
+    (req as any).user = { id: payload.userId }; // <-- ici
     next();
   } catch (err) {
     res.status(401).json({ error: 'Invalid token' });
