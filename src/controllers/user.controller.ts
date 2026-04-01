@@ -330,7 +330,7 @@ export const requestPasswordReset = async (req: Request, res: Response) => {
   });
 
   await sendResetEmail(email, otpCode);
-  res.json({ message: 'Reset email sent', passwordResetToken: otpCode, passwordResetExpires: expires });
+  res.json({ message: 'Reset email sent. Check your inbox.' });
   } catch (error) {
     console.error('Error sending reset email:', error);
     res.status(500).json({ error: 'Failed to send reset email' });
