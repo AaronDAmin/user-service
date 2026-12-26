@@ -1,17 +1,20 @@
 import { Request, Response } from 'express';
-import { PrismaClient } from '@prisma/client';
+import { randomInt } from 'crypto';
 import bcrypt from 'bcrypt';
 import {
   signAccessToken,
   signRefreshToken,
-  verifyAccessToken,
   verifyRefreshToken,
 } from '../utils/jwt';
 import { sendResetEmail } from '../utils/email';
+import { prisma } from '../utils/prisma';
+import { findCurrentUser } from '../middlewares/user.middleware';
 import dotenv from 'dotenv';
 dotenv.config();  
 
-const prisma = new PrismaClient();
+const RESET_CODE_LIFETIME = 10 * 60 * 1000;
+const RESET_CODE_COOLDOWN = 60 * 1000;
+const RESET_CODE_MAX_ATTEMPTS = 5;
 
 const COOKIE_OPTIONS = {
   httpOnly: true,
@@ -28,8 +31,11 @@ export const registerUser = async (req: Request, res: Response) => {
     return res.status(400).json({ message: 'All fields are required.' });
   }
   try {
-    if (!/\S+@\S+\.\S+/.test(email)) {
-      throw new Error('Invalid email format.');
+    if (typeof email !== 'string' || !/\S+@\S+\.\S+/.test(email)) {
+      return res.status(400).json({ message: 'Invalid email format.' });
+    }
+    if (typeof password !== 'string' || password.length < 6) {
+      return res.status(400).json({ message: 'Password must be at least 6 characters long.' });
     }
     const exists = await prisma.user.findUnique({ where: { email } });
     if (exists) return res.status(409).json({ message: 'Email already exists.' });
@@ -41,10 +47,12 @@ export const registerUser = async (req: Request, res: Response) => {
       passwordHash,
       profile: { create: { userName, age, gender } },
     },
-    include: { profile: true },
+    // Never select passwordHash or the reset code here: this goes to the client.
+    select: { id: true, email: true, role: true, tokenVersion: true, createdAt: true, profile: true },
   });
 
-  const accessToken = signAccessToken(newUser.id);
+  const { tokenVersion, ...publicUser } = newUser;
+  const accessToken = signAccessToken(newUser.id, tokenVersion);
   const refreshToken = signRefreshToken(newUser.id);
   await prisma.refreshToken.create({
     data: {
@@ -52,7 +60,7 @@ export const registerUser = async (req: Request, res: Response) => {
       expiresAt: new Date(Date.now()  + COOKIE_OPTIONS.maxAge),
     },
   });
-  res.cookie('refreshToken', refreshToken, COOKIE_OPTIONS).status(201).json({ user: newUser, accessToken, refreshToken });
+  res.cookie('refreshToken', refreshToken, COOKIE_OPTIONS).status(201).json({ user: publicUser, accessToken, refreshToken });
   } catch (error) {
     console.error('Error registering user:', error);
     res.status(500).json({ error: 'Internal server error' });
@@ -62,6 +70,9 @@ export const registerUser = async (req: Request, res: Response) => {
 // ▸ LOGIN (set HTTP-only cookie)
 export const loginUser = async (req: Request, res: Response) => {
   const { email, password } = req.body;
+  if (typeof email !== 'string' || typeof password !== 'string') {
+    return res.status(400).json({ error: 'Email and password are required.' });
+  }
   const ip = req.ip as string, ua = req.get('User-Agent') || '';
   const user = await prisma.user.findUnique({ where: { email } });
   let success = false;
@@ -72,7 +83,7 @@ export const loginUser = async (req: Request, res: Response) => {
       return res.status(403).json({ error: 'User is blocked.' });
     }
     success = true;
-    const accessToken = signAccessToken(user.id);
+    const accessToken = signAccessToken(user.id, user.tokenVersion);
     const refreshToken = signRefreshToken(user.id);
     await prisma.refreshToken.create({
       data: {
@@ -85,7 +96,10 @@ export const loginUser = async (req: Request, res: Response) => {
     res.status(401).json({ error: 'Invalid credentials.' });
   }
 
-  await prisma.loginHistory.create({ data: { userId: user?.id || 0, ip, userAgent: ua, success } });
+  // History belongs to an account, so attempts on unknown emails are not recorded.
+  if (user) {
+    await prisma.loginHistory.create({ data: { userId: user.id, ip, userAgent: ua, success } });
+  }
 };
 
 // ▸ REFRESH (read token from cookie)
@@ -101,16 +115,24 @@ export const refreshToken = async (req: Request, res: Response) => {
 
   const tokenRecord = await prisma.refreshToken.findUnique({
     where: { token: tokenFromCookie },
+    include: { user: { select: { isBlocked: true, tokenVersion: true } } },
   });
 
   if (!tokenRecord || tokenRecord.expiresAt < new Date()) {
     return res.status(403).json({ error: 'Refresh token expired or not found' });
   }
 
-  // Invalidate old token, issue new one
-  await prisma.refreshToken.delete({ where: { token: tokenFromCookie } });
+  if (tokenRecord.user.isBlocked) {
+    return res.status(403).json({ error: 'User is blocked.' });
+  }
 
-  const newAccess = signAccessToken(payload.userId);
+  // Invalidate old token, issue new one. If two requests race, only one wins.
+  const { count } = await prisma.refreshToken.deleteMany({ where: { token: tokenFromCookie } });
+  if (count === 0) {
+    return res.status(403).json({ error: 'Refresh token expired or not found' });
+  }
+
+  const newAccess = signAccessToken(payload.userId, tokenRecord.user.tokenVersion);
   const newRefresh = signRefreshToken(payload.userId);
 
   await prisma.refreshToken.create({
@@ -291,12 +313,11 @@ export const deleteUser = async (req: Request, res: Response) => {
     res.clearCookie('refreshToken', COOKIE_OPTIONS);
 
     return res.json({ message: "Utilisateur supprimé avec succès (cascade effectuée)." });
-  } catch (error: any) {
+  } catch (error) {
     console.error("Erreur lors de la suppression :", error);
 
     return res.status(500).json({
       error: "Erreur lors de la suppression de l’utilisateur.",
-      detail: error.message || error,
     });
   }
 };
@@ -304,90 +325,102 @@ export const deleteUser = async (req: Request, res: Response) => {
 // ▸ RESET PASSWORD FLOW
 export const requestPasswordReset = async (req: Request, res: Response) => {
   const { email } = req.body;
+  if (typeof email !== 'string' || !email) {
+    return res.status(400).json({ error: 'Email is required' });
+  }
+  if (!/\S+@\S+\.\S+/.test(email)) {
+    return res.status(400).json({ error: 'Invalid email format' });
+  }
+  if (email.length > 255) {
+    return res.status(400).json({ error: 'Email is too long' });
+  }
+
+  // Same answer in every case, so nobody can find out which emails have an account.
+  const answer = { message: 'If this account exists, a reset code has been sent.' };
+
   try {
-    if (!email) {
-      return res.status(400).json({ error: 'Email is required' });
-    }
-    if (!/\S+@\S+\.\S+/.test(email)) {
-      return res.status(400).json({ error: 'Invalid email format' });
-    } 
-    if (email.length > 255) {
-      return res.status(400).json({ error: 'Email is too long' });
-    }
+    const now = Date.now();
+    const code = randomInt(100000, 1000000).toString();
+    const codeHash = await bcrypt.hash(code, 10);
 
-  const user = await prisma.user.findUnique({ where: { email } });
-  if (!user) return res.status(404).json({ error: 'User not found' });
+    // One code per minute and per account. The condition is part of the update,
+    // so parallel requests cannot each get a fresh set of attempts.
+    const { count } = await prisma.user.updateMany({
+      where: {
+        email,
+        OR: [
+          { passwordResetExpires: null },
+          { passwordResetExpires: { lte: new Date(now + RESET_CODE_LIFETIME - RESET_CODE_COOLDOWN) } },
+        ],
+      },
+      data: {
+        passwordResetToken: codeHash,
+        passwordResetExpires: new Date(now + RESET_CODE_LIFETIME),
+        passwordResetAttempts: 0,
+      },
+    });
 
-  const otpCode = Math.floor(100000 + Math.random() * 900000).toString(); // 6 chiffres
-  const expires = new Date(Date.now() + 1 * 60 * 1000); // 1 minute
-
-  await prisma.user.update({
-    where: { email },
-    data: {
-      passwordResetToken: otpCode,
-      passwordResetExpires: expires,
-    },
-  });
-
-  await sendResetEmail(email, otpCode);
-  res.json({ message: 'Reset email sent. Check your inbox.' });
+    // Not awaited: the response time must not reveal that an email was sent.
+    if (count === 1) void sendResetEmail(email, code);
+    res.json(answer);
   } catch (error) {
-    console.error('Error sending reset email:', error);
-    res.status(500).json({ error: 'Failed to send reset email' });
-  }   
+    console.error('Error requesting password reset:', error);
+    res.status(500).json({ error: 'Failed to request password reset' });
+  }
 };
 
 export const resetPassword = async (req: Request, res: Response) => {
-  let { otpCode, newPassword } = req.body;
-  otpCode = otpCode.toString().trim();
-  if (!newPassword || newPassword.length < 6) {
+  const { email, otpCode, newPassword } = req.body;
+  const code = String(otpCode ?? '').trim();
+  if (typeof email !== 'string' || !email || !code) {
+    return res.status(400).json({ error: 'Email and OTP code are required' });
+  }
+  if (typeof newPassword !== 'string' || newPassword.length < 6) {
     return res.status(400).json({ error: 'New password must be at least 6 characters long' });
   }
 
-  if (!otpCode || !newPassword) {
-    return res.status(400).json({ error: 'OTP code and new password are required' });
-  } 
-  
   try {
-  const user = await prisma.user.findFirst({
-    where: {
-      passwordResetToken: otpCode,
-      passwordResetExpires: { gt: new Date() },
-    },
-  });
+    // Count the attempt before checking the code, so parallel guesses are all counted.
+    const { count } = await prisma.user.updateMany({
+      where: {
+        email,
+        passwordResetToken: { not: null },
+        passwordResetExpires: { gt: new Date() },
+        passwordResetAttempts: { lt: RESET_CODE_MAX_ATTEMPTS },
+      },
+      data: { passwordResetAttempts: { increment: 1 } },
+    });
+    const user = count === 1 ? await prisma.user.findUnique({ where: { email } }) : null;
+    if (!user?.passwordResetToken || !(await bcrypt.compare(code, user.passwordResetToken))) {
+      return res.status(400).json({ error: 'Invalid or expired code' });
+    }
 
-  if (!user) return res.status(400).json({ error: 'Invalid or expired token' });
+    const passwordHash = await bcrypt.hash(newPassword, 10);
+    // The code is part of the condition, so it can only be used once.
+    const updated = await prisma.user.updateMany({
+      where: { id: user.id, passwordResetToken: user.passwordResetToken },
+      data: {
+        passwordHash,
+        passwordResetToken: null,
+        passwordResetExpires: null,
+        passwordResetAttempts: 0,
+        tokenVersion: { increment: 1 }, // revokes every access token
+      },
+    });
+    if (updated.count === 0) {
+      return res.status(400).json({ error: 'Invalid or expired code' });
+    }
+    await prisma.refreshToken.deleteMany({ where: { userId: user.id } });
 
-  const hash = await bcrypt.hash(newPassword, 10);
-
-  await prisma.user.update({
-    where: { id: user.id },
-    data: {
-      passwordHash: hash,
-      passwordResetToken: null,
-      passwordResetExpires: null,
-    },
-  });
-  // Clear cookies if any
-  res.clearCookie('refreshToken', COOKIE_OPTIONS);
-  }
-  catch (error) {
+    res.clearCookie('refreshToken', COOKIE_OPTIONS).json({ message: 'Password updated' });
+  } catch (error) {
     console.error('Error resetting password:', error);
-    return res.status(500).json({ error: 'Failed to reset password' });
+    res.status(500).json({ error: 'Failed to reset password' });
   }
-  res.json({ message: 'Password updated' });
 };
 
-export const checkSession = (req: Request, res: Response) => {
-  const token = req.cookies['accessToken'];
-  if (!token) return res.status(200).json({ authenticated: false });
-
-  try {
-    verifyAccessToken(token);
-    res.status(200).json({ authenticated: true });
-  } catch (err) {
-    res.status(200).json({ authenticated: false });
-  }
+export const checkSession = async (req: Request, res: Response) => {
+  res.json({ authenticated: (await findCurrentUser(req)) !== null });
 };
 
 // ▸ LOGIN HISTORY
@@ -401,15 +434,17 @@ export const getLoginHistory = async (req: Request, res: Response) => {
   res.json({ history: logs });
 };
 
-// ▸ BLOCK / UNBLOCK USER
-export const blockUser = async (req: Request, res: Response) => {
-  const { id } = req.params;
-  await prisma.user.update({ where: { id: Number(id) }, data: { isBlocked: true } });
-  res.json({ message: 'User blocked.' });
+// ▸ BLOCK / UNBLOCK USER (admin only)
+const setBlocked = async (req: Request, res: Response, isBlocked: boolean) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid user id' });
+
+  const { count } = await prisma.user.updateMany({ where: { id }, data: { isBlocked } });
+  if (count === 0) return res.status(404).json({ error: 'User not found' });
+
+  if (isBlocked) await prisma.refreshToken.deleteMany({ where: { userId: id } });
+  res.json({ message: isBlocked ? 'User blocked.' : 'User unblocked.' });
 };
 
-export const unblockUser = async (req: Request, res: Response) => {
-  const { id } = req.params;
-  await prisma.user.update({ where: { id: Number(id) }, data: { isBlocked: false } });
-  res.json({ message: 'User unblocked.' });
-};
+export const blockUser = (req: Request, res: Response) => setBlocked(req, res, true);
+export const unblockUser = (req: Request, res: Response) => setBlocked(req, res, false);

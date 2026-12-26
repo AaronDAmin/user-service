@@ -8,6 +8,8 @@ import userRoutes from './routes/user.route';
 dotenv.config();
 
 const app = express();
+// Number of reverse proxies in front of the app. Rate limits need the real client IP.
+app.set('trust proxy', Number(process.env.TRUST_PROXY) || 0);
 app.use(cors({ origin: 'http://localhost:3000',credentials: true }));
 app.use(express.json());
 app.use(cookieParser());
