@@ -15,6 +15,8 @@ model User {
   role                 String          @default("USER")
   passwordResetToken   String?         @unique
   passwordResetExpires DateTime?
+  passwordResetAttempts Int            @default(0)
+  tokenVersion         Int             @default(0)
   refreshTokens        RefreshToken[]  
   profile              Profile?        
   loginHistory         LoginHistory[] 

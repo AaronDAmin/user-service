@@ -1,21 +1,43 @@
-// src/middleware/authenticate.ts
 import { Request, Response, NextFunction } from 'express';
-import jwt from 'jsonwebtoken';
-import dotenv from 'dotenv';
-dotenv.config();
+import { prisma } from '../utils/prisma';
+import { verifyAccessToken } from '../utils/jwt';
 
-export const authenticate = (req: Request, res: Response, next: NextFunction):any => {
+// Returns the user behind the Bearer token, or null if the token is missing,
+// invalid, revoked by a password change, or if the account is blocked.
+export const findCurrentUser = async (req: Request) => {
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer '))
-    return res.status(401).json({ error: 'No token provided' });
+  if (!authHeader?.startsWith('Bearer ')) return null;
 
-  const token = authHeader.split(' ')[1];
-
+  let payload;
   try {
-    const payload = jwt.verify(token, process.env.ACCESS_TOKEN_SECRET!) as { userId: string };
-    (req as any).user = { id: payload.userId }; // <-- ici
-    next();
-  } catch (err) {
-    res.status(401).json({ error: 'Invalid token' });
+    payload = verifyAccessToken(authHeader.slice('Bearer '.length));
+  } catch {
+    return null;
   }
+
+  const user = await prisma.user.findUnique({
+    where: { id: payload.userId },
+    select: { id: true, role: true, isBlocked: true, tokenVersion: true },
+  });
+  if (!user || user.isBlocked) return null;
+  if ((payload.tokenVersion ?? 0) !== user.tokenVersion) return null;
+  return { id: user.id, role: user.role };
+};
+
+export const authenticate = async (req: Request, res: Response, next: NextFunction) => {
+  const user = await findCurrentUser(req);
+  if (!user) {
+    res.status(401).json({ error: 'Missing or invalid token' });
+    return;
+  }
+  (req as any).user = user;
+  next();
+};
+
+export const requireAdmin = (req: Request, res: Response, next: NextFunction) => {
+  if ((req as any).user?.role !== 'ADMIN') {
+    res.status(403).json({ error: 'Admin role required' });
+    return;
+  }
+  next();
 };
